@@ -6,8 +6,10 @@ import {
   getNote,
   deleteNotes,
   getMeta,
-  setMeta
+  setMeta,
+  patchCovers
 } from "./db.js";
+import { cacheCovers } from "./coverCache.js";
 
 /* 点工具栏图标打开侧边栏。
  * Chrome / Edge 都是 Chromium，同一个 sidePanel API；但个别 Edge 版本
@@ -370,9 +372,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     /* 记下收藏者自己的 uid（打开笔记页要用） */
     if (msg.uid) setMeta("ownerUid", msg.uid).catch(() => {});
     if (items.length) {
-      saveNotes(items)
-        .then(() => sendResponse({ ok: true, count: items.length }))
-        .catch((e) => sendResponse({ ok: false, error: String(e) }));
+      /* 先把文字数据落库，再趁封面签名还新鲜把图片抓成本地数据回填。
+       * 两步都在消息通道关闭前完成，service worker 才会一直活着把图下完；
+       * 下载失败只影响封面，不回滚已入库的笔记。 */
+      (async () => {
+        try {
+          await saveNotes(items);
+        } catch (e) {
+          console.debug("[xhsfav] 采集入库失败：", e);
+          sendResponse({ ok: false, error: String(e) });
+          return;
+        }
+        let covers = 0;
+        try {
+          const patches = await cacheCovers(items);
+          if (patches.length) {
+            await patchCovers(patches);
+            covers = patches.length;
+          }
+        } catch (e) {
+          console.debug("[xhsfav] 封面本地化失败（不影响入库）：", e);
+        }
+        sendResponse({ ok: true, count: items.length, covers });
+      })();
     } else {
       sendResponse({ ok: true, count: 0 });
     }

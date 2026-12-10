@@ -11,6 +11,7 @@ import {
   setUnfavQueue,
   clearAll
 } from "../db.js";
+import { resolveCover } from "../coverCache.js";
 import { classify, MAX_PER_RUN, isReservedFolderName } from "../ai.js";
 import { DEFAULT_DEEPSEEK_KEY, MAX_FOLDERS, loadLocalKey } from "../config.js";
 
@@ -71,11 +72,9 @@ function noteUrl(n) {
   );
 }
 
-/* 库里可能存着旧数据（http 开头），渲染时再兜底一次：
- * chrome-extension:// 是安全上下文，http 图片会被混合内容策略拦掉。 */
-function coverUrl(u) {
-  return String(u || "").replace(/^http:\/\//i, "https://");
-}
+/* 封面取图统一走 coverCache.resolveCover：本地 data URL 优先，远程地址仅兜底。
+ * 传整条 note（不是字符串）；旧数据里的 http 会在那里统一升成 https。 */
+const coverUrl = resolveCover;
 
 function folderName(id) {
   const f = state.folders.find((x) => x.id === id);
@@ -372,7 +371,7 @@ function renderList() {
         return `<div class="item ${state.selected.has(n.id) ? "sel" : ""}" data-id="${esc(n.id)}">
           <div class="tick"></div>
           <div class="cover">${
-            n.cover ? `<img src="${esc(coverUrl(n.cover))}" loading="lazy" alt="">` : ""
+            coverUrl(n) ? `<img src="${esc(coverUrl(n))}" loading="lazy" alt="">` : ""
           }</div>
           <div class="body">
             <p class="title">${esc(n.title)}</p>
@@ -394,6 +393,8 @@ function renderList() {
       row.after(openEl);
       row.classList.add("open");
       detailRowEl = row;
+      /* 列表重绘可能打断展开动画，别让详情卡在半高度 */
+      if (!openEl.classList.contains("det-settled")) settleDetail(openEl);
     } else {
       /* 这一条被移走/删掉了，详情跟着收起 */
       closeDetail();
@@ -512,6 +513,15 @@ new IntersectionObserver((entries) => {
 
 /* ---------------- 列表交互 ---------------- */
 
+/* 远程兜底图（旧数据里已过期的签名 URL）会 403，别露出破图图标；
+ * img 的 error 不冒泡，必须用捕获阶段的事件委托。 */
+listEl.addEventListener("error", (e) => {
+  const t = e.target;
+  if (t && t.tagName === "IMG" && t.parentElement) {
+    t.parentElement.classList.add("bad");
+  }
+}, true);
+
 listEl.addEventListener("click", (e) => {
   const item = e.target.closest(".item");
   if (!item) return;
@@ -531,10 +541,96 @@ listEl.addEventListener("click", (e) => {
  * 点同一条、点「收起」、Esc 都收起，保存后自动收起。 */
 let detailRowEl = null;
 
+/* 详情展开动画：只改视觉，不动 on / inline / detailId 这些逻辑状态。
+ * 编辑区不淡入：内容从第一帧就可见，被 overflow 裁切，随高度一起露出。
+ * closeDetail() 仍是同步收起，测试里对 classList、保存、Esc 的断言，
+ * 以及「保存后立刻刷新列表」的流程都不受影响。 */
+let detailSeq = 0;
+
+/* 收起也走动画：真身必须同步归位（测试与列表重绘都依赖这一点），
+ * 所以留一个「影子」在原位置做高度收缩，动画结束自动移除。 */
+let ghostSeq = 0;
+
+function clearGhosts() {
+  $$(".det-ghost").forEach((g) => g.remove());
+}
+
+function collapseDetail(el, row, h) {
+  clearGhosts();
+  const ghost = el.cloneNode(true);
+  /* 影子不能和真身抢 id，否则 $("#detail") 会拿到影子 */
+  ghost.removeAttribute("id");
+  ghost.querySelectorAll("[id]").forEach((x) => x.removeAttribute("id"));
+  ghost.className = "sheet inline det-ghost";
+  ghost.style.height = Math.max(0, h) + "px";
+  ghost.style.opacity = "";
+  if (!row.isConnected) return;
+  row.after(ghost);
+
+  const seq = ++ghostSeq;
+  const raf =
+    typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (fn) => setTimeout(fn, 16);
+  raf(() =>
+    raf(() => {
+      if (seq === ghostSeq && ghost.isConnected) ghost.style.height = "0px";
+    })
+  );
+  setTimeout(() => {
+    if (seq === ghostSeq) ghost.remove();
+  }, 360);
+}
+
+function settleDetail(el) {
+  const target = el || $("#detail");
+  target.classList.add("det-settled", "det-revealed");
+  target.style.height = "";
+}
+
+function extendDetail(el) {
+  /* 先按自然高度量一次再回到 0：同一同步帧内完成，浏览器不会闪 */
+  el.style.height = "auto";
+  const h = el.scrollHeight || el.getBoundingClientRect().height || 0;
+  el.style.height = "0px";
+  el.classList.remove("det-settled", "det-revealed");
+  const seq = ++detailSeq;
+  const raf =
+    typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (fn) => setTimeout(fn, 16);
+  raf(() =>
+    raf(() => {
+      if (seq !== detailSeq || !el.classList.contains("inline")) return;
+      el.style.height = h + "px";
+      el.classList.add("det-revealed");
+    })
+  );
+  setTimeout(() => {
+    if (seq !== detailSeq || !el.classList.contains("inline")) return;
+    settleDetail(el);
+    /* 等高度长出来再滚到可见，0 高度时算不准位置 */
+    if (detailRowEl && typeof el.scrollIntoView === "function") {
+      try {
+        el.scrollIntoView({ block: "nearest" });
+      } catch (e) {
+        /* 老内核不认 options，忽略 */
+      }
+    }
+  }, 380);
+}
+
 function closeDetail() {
   const el = $("#detail");
-  el.classList.remove("on", "inline");
-  if (detailRowEl) detailRowEl.classList.remove("open");
+  const wasInline = el.classList.contains("inline");
+  const row = detailRowEl;
+  /* 量收缩起点：真身马上归位，影子要带着这个高度留下来 */
+  const h = wasInline && row ? el.getBoundingClientRect().height || el.scrollHeight || 0 : 0;
+
+  detailSeq++; /* 作废进行中的展开动画 */
+  el.classList.remove("on", "inline", "det-settled", "det-revealed");
+  el.style.height = "";
+  if (row) row.classList.remove("open");
   detailRowEl = null;
   state.detailId = null;
   fsClose();
@@ -542,11 +638,14 @@ function closeDetail() {
   if (el.parentElement && el.parentElement !== document.body) {
     document.body.appendChild(el);
   }
+  if (wasInline && row && h > 0) collapseDetail(el, row, h);
 }
 
 function openDetail(id) {
   const n = state.notes.find((x) => x.id === id);
   if (!n) return;
+
+  clearGhosts(); /* 快速连点时不要让上一个收缩影子叠在新详情上 */
 
   /* 同一条再点一次 = 收起 */
   if (state.detailId === id && $("#detail").classList.contains("on")) {
@@ -579,13 +678,9 @@ function openDetail(id) {
     detailRowEl = row;
   }
   $("#detail").classList.add("on", "inline");
-  if (detailRowEl && typeof $("#detail").scrollIntoView === "function") {
-    try {
-      $("#detail").scrollIntoView({ block: "nearest" });
-    } catch (e) {
-      /* 老内核不认 options，忽略 */
-    }
-  }
+  /* 从这一条下面缓缓长出来，而不是整块弹出 */
+  if (detailRowEl) extendDetail($("#detail"));
+  else settleDetail($("#detail"));
 }
 
 /* 所属文件夹：自定义下拉（原生 select 的悬停蓝色和直角用 CSS 改不掉，只能自己画） */
@@ -710,6 +805,12 @@ $("#dUnfav").addEventListener("click", async () => {
 /* ---------------- 多选 ---------------- */
 
 $("#btn-select").addEventListener("click", () => {
+  /* 库里一条都没有时，「选择」没有对象可选：先让人去采集，
+   * 而不是进入多选、点半天才发现底栏里的按钮全是空的。 */
+  if (!state.notes.length) {
+    toast("请先采集收藏", 2600);
+    return;
+  }
   state.picking = !state.picking;
   if (!state.picking) state.selected.clear();
   renderAll();

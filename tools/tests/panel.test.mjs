@@ -2279,6 +2279,56 @@ ok("确认后文件夹个数没变", (await db.getAllFolders()).length === 10);
   ok("四档文件都在、都是正方形 PNG 且尺寸对得上", allOk, detail.join(" "));
 }
 
+/* ---------------- 封面「隔天全部失效」回归 ----------------
+ * 小红书 CDN 封面是带时效签名的临时 URL，一批采集共享同一时间戳，
+ * 过期后整批 403。修复：采集时下载压缩成本地 data URL 存库，渲染只读本地。 */
+const cc = await import("file:///" + path.join(ROOT, "coverCache.js").replace(/\\/g, "/"));
+
+ok("取图优先本地缓存 data URL", cc.resolveCover({ cover: "https://旧签名/x", coverData: "data:image/webp;base64,AAA" }) === "data:image/webp;base64,AAA");
+ok("无本地缓存时兜底远程地址", cc.resolveCover({ cover: "https://a/x.jpg" }) === "https://a/x.jpg");
+ok("兜底时把旧 http 封面升成 https", cc.resolveCover({ cover: "http://sns-webpic-qc.xhscdn.com/x" }) === "https://sns-webpic-qc.xhscdn.com/x");
+ok("没有封面时返回空串", cc.resolveCover({}) === "" && cc.resolveCover(null) === "");
+ok("已有本地封面的条目跳过下载", cc.needsCover({ cover: "https://a", coverData: "data:image/webp;base64,AAA" }) === false);
+ok("缺本地封面的条目需要下载", cc.needsCover({ cover: "https://a" }) === true);
+
+/* mock 一个能返回 blob 的 fetch，验证「远程 URL → 本地 data URL」整条链路 */
+const origFetch = global.fetch;
+const fakeBlob = {
+  type: "image/webp",
+  size: 3,
+  arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+};
+global.fetch = async () => ({ ok: true, status: 200, blob: async () => fakeBlob });
+const cached = await cc.cacheCovers([
+  { id: "cc1", cover: "http://sns-webpic-qc.xhscdn.com/202611121612/abc/x!nc_n_webp_prv_1" }
+]);
+ok("采集时把封面转成本地 data URL", cached.length === 1 && /^data:image\/webp;base64,/.test(cached[0].coverData), cached.length ? cached[0].coverData.slice(0, 40) : "空");
+ok("回填补丁带上笔记 id", cached.length === 1 && cached[0].id === "cc1");
+ok("已有本地封面的条目不会被重复下载", (await cc.cacheCovers([{ id: "cc2", cover: "https://a", coverData: "data:image/webp;base64,AAA" }])).length === 0);
+global.fetch = async () => ({ ok: false, status: 403, blob: async () => ({}) });
+ok("403 的过期封面静默跳过、不抛错", (await cc.cacheCovers([{ id: "cc3", cover: "https://a" }])).length === 0);
+global.fetch = origFetch;
+
+/* 源码契约：渲染传整条 note（否则读不到 coverData）、失败图有占位 */
+const panelSrc2 = fs.readFileSync(path.join(ROOT, "panel/panel.js"), "utf8");
+ok("列表渲染传整条 note 给取图函数", /coverUrl\(n\)/.test(panelSrc2) && !/coverUrl\(n\.cover\)/.test(panelSrc2));
+ok("封面加载失败有占位处理", /addEventListener\(\s*["']error["']/.test(panelSrc2));
+const bgSrc = fs.readFileSync(path.join(ROOT, "background.js"), "utf8");
+ok("采集链路里下载并回填本地封面", /cacheCovers\(items\)/.test(bgSrc) && /patchCovers\(patches\)/.test(bgSrc));
+const mf2 = JSON.parse(fs.readFileSync(path.join(ROOT, "..", "manifest.json"), "utf8"));
+ok("manifest 声明了 xhscdn 图片域权限", (mf2.host_permissions || []).some((h) => /xhscdn/.test(h)));
+
+/* --- 空库时点「选择」：只提示先采集，不进入多选 --- */
+if ($("#selbar").classList.contains("on")) {
+  $("#btn-select").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+}
+await db.clearAll();
+await sleep(1600); /* 面板每 1.5s 自动刷新一次 */
+ok("清空后列表为空", $$(".item").length === 0, $$(".item").length + " 条");
+$("#btn-select").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+ok("空库点「选择」不进入多选", !$("#selbar").classList.contains("on"));
+ok("空库点「选择」提示先采集", /采集/.test($("#toast").textContent), $("#toast").textContent);
+
 const failed = results.filter((r) => !r.pass);
 process.exitCode = failed.length ? 1 : 0;
 console.log("\n=== " + (results.length - failed.length) + "/" + results.length + " 通过 ===");

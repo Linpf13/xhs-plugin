@@ -503,7 +503,7 @@ header h1 {
   padding: 11px 16px;
   border-bottom: 1px solid #f6f7f8;
   cursor: pointer;
-  transition: background-color 0.15s;
+  transition: background-color 0.15s, border-bottom-color 0.2s;
 }
 
 .item:hover {
@@ -553,6 +553,7 @@ body.picking .item .tick {
 }
 
 .cover {
+  position: relative;
   width: 56px;
   height: 56px;
   flex: 0 0 auto;
@@ -567,6 +568,18 @@ body.picking .item .tick {
   object-fit: cover;
   display: block;
 }
+
+/* 远程兜底图（旧数据里已过期的签名 URL）会 403：别露出破图图标，换成占位。
+ * 正常情况走本地 coverData，不会触发这里。 */
+.cover.bad img { display: none; }
+.cover.bad::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: no-repeat center / 20px 20px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23b6bac2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2'/%3E%3Ccircle cx='8.5' cy='8.5' r='1.5'/%3E%3Cpath d='M21 15l-5-5L5 21'/%3E%3C/svg%3E");
+}
+/* 深色下的底色沿用文件后半段已有的 .cover 深色规则，这里不重复声明，
+ * 以免打断「深色块必须排在所有浅色规则之后」的顺序约束。 */
 
 .title {
   margin: 0;
@@ -1477,6 +1490,13 @@ button.primary[disabled] {
   border-left: 2px solid #ff2442;
   border-bottom: 1px solid #f3f4f5;
   background: #fcfcfd;
+  /* 从条目下缘「延伸」出来：高度 0 → 内容高度。
+     编辑信息从第一帧就完整可见，靠 overflow 裁切随高度同步露出，
+     不先伸出空框、再等内容淡入。收尾交给 .det-settled 恢复 overflow，
+     否则「所属文件夹」的绝对定位下拉会被裁掉。 */
+  height: 0;
+  overflow: hidden;
+  transition: height 0.34s cubic-bezier(0.22, 0.68, 0.24, 1);
 }
 
 /* 「收起」跟着笔记本身走：展开的那一条右端显示，而不是飘在下拉框那行右边 */
@@ -1527,6 +1547,7 @@ body.picking .item .fold {
 }
 
 .sheet.inline .sheet-foot {
+  flex: none; /* 高度过渡时按钮区不能被 flex 压扁，只能被裁切 */
   padding: 6px 16px 12px;
   border-top: 0;
 }
@@ -1535,8 +1556,30 @@ body.picking .item .fold {
   transform: none;
 }
 
+/* det-revealed 只作状态标记：内容不淡入，随卡片高度同步露出 */
+.sheet.inline.det-revealed {
+  opacity: 1;
+}
+
+/* 动画结束（或列表重绘打断动画）后的稳定态 */
+.sheet.inline.det-settled {
+  height: auto;
+  overflow: visible;
+  opacity: 1;
+  transition: none;
+}
+
+/* 收起动画：真身已同步归位，影子留在原条目下缘收缩回去。
+   内容不淡出，跟着高度一起收；pointer-events:none 不挡列表点击。 */
+.sheet.inline.det-ghost {
+  pointer-events: none;
+  overflow: hidden;
+  transition: height 0.3s cubic-bezier(0.4, 0, 0.9, 0.6);
+}
+
 .item.open {
   background: #fcfcfd;
+  border-bottom-color: transparent; /* 和下面的详情连成一体 */
 }
 
 /* ================================================================

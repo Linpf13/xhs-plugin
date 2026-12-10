@@ -148,6 +148,25 @@ export function putNote(note) {
   });
 }
 
+/* 批量回填封面本地数据（采集时下载好的 data URL）。
+ * 只改 coverData 一个字段，不碰标题/文件夹/备注等本地编辑过的字段。
+ * 下载失败的条目不会出现在 patches 里，旧值自然保留。 */
+export function patchCovers(patches) {
+  return run(NOTE_STORE, "readwrite", (tx) => {
+    const store = tx.objectStore(NOTE_STORE);
+    for (const p of patches) {
+      const r = store.get(p.id);
+      r.onsuccess = () => {
+        const n = r.result;
+        if (!n) return;
+        n.coverData = p.coverData;
+        store.put(n);
+      };
+    }
+    return patches.length;
+  });
+}
+
 /* 改单条：文件夹 / 备注都走这里 */
 export function updateNote(id, patch) {
   return run(NOTE_STORE, "readwrite", (tx) => {
